@@ -202,12 +202,16 @@ class WebGPUBindingUtils {
 
 		if ( updateRanges.length === 0 ) {
 
-			device.queue.writeBuffer(
-				buffer,
-				0,
-				array,
-				0
-			);
+			if ( backend.commandBatcher.stageBufferWrite( buffer, 0, array, 0, array.byteLength ) === false ) {
+
+				device.queue.writeBuffer(
+					buffer,
+					0,
+					array,
+					0
+				);
+
+			}
 
 		} else {
 
@@ -236,14 +240,19 @@ class WebGPUBindingUtils {
 				const size = ( end - start ) * byteOffsetFactor;
 
 				const bufferOffset = dataOffset * ( isTyped ? array.BYTES_PER_ELEMENT : 1 ); // bufferOffset is always in bytes
+				const byteSize = size * ( isTyped ? array.BYTES_PER_ELEMENT : 1 );
 
-				device.queue.writeBuffer(
-					buffer,
-					bufferOffset,
-					array,
-					dataOffset,
-					size
-				);
+				if ( backend.commandBatcher.stageBufferWrite( buffer, bufferOffset, array, bufferOffset, byteSize ) === false ) {
+
+					device.queue.writeBuffer(
+						buffer,
+						bufferOffset,
+						array,
+						dataOffset,
+						size
+					);
+
+				}
 
 				// start next if possible
 

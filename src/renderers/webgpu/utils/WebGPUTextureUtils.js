@@ -740,6 +740,8 @@ class WebGPUTextureUtils {
 
 			try {
 
+				this.backend.commandBatcher.flush();
+
 				device.queue.drawElementImageToTexture( { source: image }, { texture: textureData.texture, size: { width, height } } );
 
 			} catch ( e ) {
@@ -1014,6 +1016,8 @@ class WebGPUTextureUtils {
 
 		try {
 
+			this.backend.commandBatcher.flush();
+
 			device.queue.copyExternalImageToTexture(
 				_copyExternalImageSourceInfo,
 				_copyExternalImageDestInfo,
@@ -1116,6 +1120,8 @@ class WebGPUTextureUtils {
 		_extent3D.width = image.width;
 		_extent3D.height = image.height;
 
+		this.backend.commandBatcher.flush();
+
 		device.queue.writeTexture(
 			_texelCopyTextureInfo,
 			data,
@@ -1168,6 +1174,8 @@ class WebGPUTextureUtils {
 			const bytesPerImage = bytesPerRow * rowsPerImage;
 			const textureWidth = Math.ceil( width / blockData.width ) * blockData.width;
 			const textureHeight = rowsPerImage * blockData.height;
+
+			this.backend.commandBatcher.flush();
 
 			if ( faceIndex !== - 1 ) {
 

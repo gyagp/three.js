@@ -7,6 +7,7 @@ import WGSLNodeBuilder from './nodes/WGSLNodeBuilder.js';
 import Backend from '../common/Backend.js';
 
 import WebGPUUtils, { submit } from './utils/WebGPUUtils.js';
+import WebGPUCommandBatcher from './utils/WebGPUCommandBatcher.js';
 import WebGPUAttributeUtils from './utils/WebGPUAttributeUtils.js';
 import WebGPUBindingUtils from './utils/WebGPUBindingUtils.js';
 import WebGPUCapabilities from './utils/WebGPUCapabilities.js';
@@ -126,6 +127,14 @@ class WebGPUBackend extends Backend {
 		 * @type {WebGPUUtils}
 		 */
 		this.utils = new WebGPUUtils( this );
+
+		/**
+		 * Coalesces consecutive offscreen render passes into a shared encoder and submission.
+		 *
+		 * @private
+		 * @type {WebGPUCommandBatcher}
+		 */
+		this.commandBatcher = new WebGPUCommandBatcher( this );
 
 		/**
 		 * A reference to a backend module holding shader attribute-related
@@ -263,6 +272,8 @@ class WebGPUBackend extends Backend {
 
 		device.lost.then( ( info ) => {
 
+			this.commandBatcher.onDeviceLost();
+
 			if ( info.reason === 'destroyed' ) return;
 
 			const deviceLossInfo = {
@@ -304,6 +315,8 @@ class WebGPUBackend extends Backend {
 	 * @param {?GPUTexture} [depthTexture=null] - Optional shared XR depth-stencil GPUTexture.
 	 */
 	setXRRenderTargetTextures( renderTarget, colorTexture, viewDescriptors = null, depthTexture = null ) {
+
+		this.commandBatcher.flush();
 
 		// Update the external XR texture without replacing the cached MSAA attachments.
 		const textureData = this.get( renderTarget.texture );
@@ -419,6 +432,7 @@ class WebGPUBackend extends Backend {
 	 */
 	async getArrayBufferAsync( attribute, target = null, offset = 0, count = - 1 ) {
 
+		this.commandBatcher.flush();
 		return await this.attributeUtils.getArrayBufferAsync( attribute, target, offset, count );
 
 	}
@@ -1095,13 +1109,46 @@ class WebGPUBackend extends Backend {
 
 		//
 
-		_commandEncoderDescriptor.label = 'renderContext_' + renderContext.id;
-		const encoder = device.createCommandEncoder( _commandEncoderDescriptor );
-		_commandEncoderDescriptor.reset();
+		const isLayered = this._isRenderCameraDepthArray( renderContext ) === true;
+
+		// Passes with discard storeOps, occlusion queries, layered camera bundles,
+		// or previously observed mid-pass splits on this renderTarget cannot/should not
+		// split mid-pass (avoiding extra LoadOp.Load tile traffic on TBDR GPUs), so
+		// give them a clean encoder within the same batch.
+		const targetKey = renderTarget !== null ? this.get( renderTarget ) : null;
+		let isolateEncoder = isLayered || occlusionQueryCount > 0 || ( targetKey !== null && targetKey.preferIsolatedEncoder === true );
+
+		if ( isolateEncoder === false && descriptor.depthStencilAttachment ) {
+
+			if ( descriptor.depthStencilAttachment.depthStoreOp === GPUStoreOp.Discard ||
+				descriptor.depthStencilAttachment.stencilStoreOp === GPUStoreOp.Discard ) {
+
+				isolateEncoder = true;
+
+			}
+
+		}
+
+		if ( isolateEncoder === false ) {
+
+			const colorAttachments = descriptor.colorAttachments;
+
+			for ( let i = 0, l = colorAttachments.length; i < l; i ++ ) {
+
+				if ( colorAttachments[ i ].storeOp === GPUStoreOp.Discard ) {
+
+					isolateEncoder = true;
+					break;
+
+				}
+
+			}
+
+		}
 
 		// Layered render targets: prepare bundle encoders for each camera in the array camera.
 
-		if ( this._isRenderCameraDepthArray( renderContext ) === true ) {
+		if ( isLayered === true ) {
 
 			const cameras = renderContext.camera.cameras;
 
@@ -1135,6 +1182,7 @@ class WebGPUBackend extends Backend {
 
 			// We'll complete the bundles in finishRender
 			renderContextData.currentPass = null;
+			renderContextData.passPending = false;
 
 		} else {
 
@@ -1142,30 +1190,124 @@ class WebGPUBackend extends Backend {
 			renderContextData.bundleSets = undefined;
 			renderContextData.arrayCameraRenderStages = undefined;
 
-			const currentPass = encoder.beginRenderPass( descriptor );
-			renderContextData.currentPass = currentPass;
-
-			if ( renderContext.viewport ) {
-
-				this.updateViewport( renderContext );
-
-			}
-
-			if ( renderContext.scissor ) {
-
-				this.updateScissor( renderContext );
-
-			}
+			// Defer encoder acquisition and beginRenderPass() until first draw or
+			// finishRender so pre-draw buffer updates encode copyBufferToBuffer()
+			// directly onto the shared encoder and any pre-draw flush() never leaves
+			// a stale finished encoder reference here.
+			renderContextData.currentPass = null;
+			renderContextData.passPending = true;
+			renderContextData.isolateEncoder = isolateEncoder;
 
 		}
 
 		//
 
 		renderContextData.descriptor = descriptor;
-		renderContextData.encoder = encoder;
+		this.commandBatcher.onBeginRender( renderContext );
+		renderContextData.encoder = null;
 		renderContextData.renderBundles = [];
 
+		if ( isLayered === false ) {
+
+			// Snapshot attachment load/store/clear state so a nested clear()
+			// (e.g. clearDepth() in onBeforeRender) cannot mutate the cached
+			// descriptor attachments before lazy beginRenderPass() runs.
+			this._snapshotPendingPassDescriptor( renderContext, renderContextData, descriptor );
+
+		}
+
 		this._resetRenderContextData( renderContextData );
+
+	}
+
+	/**
+	 * Snapshots mutable attachment load/store/clear properties for a pending
+	 * lazy render pass so nested clear() calls cannot overwrite them.
+	 *
+	 * @private
+	 * @param {RenderContext} renderContext - The render context.
+	 * @param {Object} renderContextData - The render context data.
+	 * @param {GPURenderPassDescriptor} descriptor - The render pass descriptor.
+	 */
+	_snapshotPendingPassDescriptor( renderContext, renderContextData, descriptor ) {
+
+		const colorAttachments = descriptor.colorAttachments;
+		const colorStates = [];
+
+		for ( let i = 0, l = colorAttachments.length; i < l; i ++ ) {
+
+			const att = colorAttachments[ i ];
+			const cv = att.clearValue;
+
+			colorStates.push( {
+				loadOp: att.loadOp,
+				storeOp: att.storeOp,
+				clearValue: cv !== undefined ? { r: cv.r, g: cv.g, b: cv.b, a: cv.a } : undefined
+			} );
+
+		}
+
+		let depthState = null;
+
+		if ( descriptor.depthStencilAttachment ) {
+
+			const dsa = descriptor.depthStencilAttachment;
+			depthState = {
+				depthLoadOp: dsa.depthLoadOp,
+				depthStoreOp: dsa.depthStoreOp,
+				depthClearValue: dsa.depthClearValue,
+				stencilLoadOp: dsa.stencilLoadOp,
+				stencilStoreOp: dsa.stencilStoreOp,
+				stencilClearValue: dsa.stencilClearValue
+			};
+
+		}
+
+		renderContextData.pendingPassState = { colorStates, depthState };
+
+	}
+
+	/**
+	 * Restores the snapshotted attachment state onto descriptor right before
+	 * lazily opening the render pass.
+	 *
+	 * @private
+	 * @param {Object} renderContextData - The render context data.
+	 */
+	_restorePendingPassDescriptor( renderContextData ) {
+
+		const state = renderContextData.pendingPassState;
+		if ( ! state ) return;
+
+		const { descriptor } = renderContextData;
+		const colorAttachments = descriptor.colorAttachments;
+
+		for ( let i = 0, l = state.colorStates.length; i < l; i ++ ) {
+
+			const att = colorAttachments[ i ];
+			const saved = state.colorStates[ i ];
+
+			att.loadOp = saved.loadOp;
+			att.storeOp = saved.storeOp;
+			att.clearValue = saved.clearValue;
+
+		}
+
+		if ( state.depthState && descriptor.depthStencilAttachment ) {
+
+			const dsa = descriptor.depthStencilAttachment;
+			const saved = state.depthState;
+
+			dsa.depthLoadOp = saved.depthLoadOp;
+			dsa.depthStoreOp = saved.depthStoreOp;
+			dsa.depthClearValue = saved.depthClearValue;
+			dsa.stencilLoadOp = saved.stencilLoadOp;
+			dsa.stencilStoreOp = saved.stencilStoreOp;
+			dsa.stencilClearValue = saved.stencilClearValue;
+
+		}
+
+		renderContextData.pendingPassState = null;
 
 	}
 
@@ -1187,6 +1329,105 @@ class WebGPUBackend extends Backend {
 		renderContextData.currentBlendColor.setRGB( 0, 0, 0 );
 		renderContextData.currentBlendAlpha = 0;
 		renderContextData.currentStencilRef = 0;
+
+	}
+
+	/**
+	 * Lazily acquires the encoder and opens the GPURenderPassEncoder for renderContext.
+	 *
+	 * @private
+	 * @param {RenderContext} renderContext - The render context.
+	 * @param {Object} renderContextData - Backend data for renderContext.
+	 */
+	_ensureRenderPassOpen( renderContext, renderContextData ) {
+
+		if ( renderContextData.passPending === true ) {
+
+			renderContextData.passPending = false;
+
+			this._restorePendingPassDescriptor( renderContextData );
+
+			const encoder = this.commandBatcher.acquireRenderEncoder( 'renderContext_' + renderContext.id, renderContextData.isolateEncoder );
+			renderContextData.encoder = encoder;
+			const currentPass = encoder.beginRenderPass( renderContextData.descriptor );
+			renderContextData.currentPass = currentPass;
+			this.commandBatcher.onRenderPassOpened( renderContext, encoder );
+
+			if ( renderContext.viewport ) {
+
+				this.updateViewport( renderContext );
+
+			}
+
+			if ( renderContext.scissor ) {
+
+				this.updateScissor( renderContext );
+
+			}
+
+		}
+
+	}
+
+	/**
+	 * Closes an open render pass on the shared encoder, seals earlier passes
+	 * into _pendingCommands, and reopens the pass with LoadOp.Load on a fresh
+	 * encoder so a pre-pass copy encoder or mid-pass boundary flush can execute
+	 * cleanly ahead of the rest of this pass. Called at most once per multi-draw pass.
+	 *
+	 * @private
+	 * @param {RenderContext} renderContext - The active render context.
+	 */
+	_splitSharedRenderPass( renderContext ) {
+
+		const renderContextData = this.get( renderContext );
+		const { descriptor } = renderContextData;
+
+		// Remember per RenderTarget (not per shared RenderContext) that this target
+		// updates buffers mid-pass so future frames isolate only its encoder without
+		// forcing unrelated single-draw targets sharing the RenderContext into separate encoders.
+		if ( renderContext.renderTarget !== null ) {
+
+			this.get( renderContext.renderTarget ).preferIsolatedEncoder = true;
+
+		}
+
+		renderContextData.currentPass.end();
+		this.commandBatcher.onRenderPassClosed( renderContextData.encoder );
+		this.commandBatcher._sealSharedEncoder();
+
+		const encoder = this.commandBatcher.acquireRenderEncoder( 'renderContext_' + renderContext.id, false );
+		renderContextData.encoder = encoder;
+
+		const colorAttachments = descriptor.colorAttachments;
+
+		for ( let i = 0, l = colorAttachments.length; i < l; i ++ ) {
+
+			colorAttachments[ i ].loadOp = GPULoadOp.Load;
+
+		}
+
+		if ( renderContext.depth && descriptor.depthStencilAttachment ) descriptor.depthStencilAttachment.depthLoadOp = GPULoadOp.Load;
+		if ( renderContext.stencil && descriptor.depthStencilAttachment ) descriptor.depthStencilAttachment.stencilLoadOp = GPULoadOp.Load;
+
+		this._continueTimestampQuery( descriptor );
+
+		renderContextData.currentPass = encoder.beginRenderPass( descriptor );
+		this.commandBatcher.onRenderPassOpened( renderContext, encoder );
+
+		this._resetRenderContextData( renderContextData );
+
+		if ( renderContext.viewport ) {
+
+			this.updateViewport( renderContext );
+
+		}
+
+		if ( renderContext.scissor ) {
+
+			this.updateScissor( renderContext );
+
+		}
 
 	}
 
@@ -1451,6 +1692,8 @@ class WebGPUBackend extends Backend {
 		const occlusionQueryCount = renderContext.occlusionQueryCount;
 		const occlusionData = this.getOcclusionData( renderContext );
 
+		this._ensureRenderPassOpen( renderContext, renderContextData );
+
 		if ( renderContextData.renderBundles.length > 0 ) {
 
 			renderContextData.currentPass.executeBundles( renderContextData.renderBundles );
@@ -1465,11 +1708,16 @@ class WebGPUBackend extends Backend {
 
 		}
 
-		// Layered render targets: execute the bundle for each layer.
+		// Layered render targets: acquire the isolated encoder only now (after all
+		// bundle recording and any mid-render texture uploads have completed) and
+		// execute the bundle for each layer.
 
-		const encoder = renderContextData.encoder;
+		let encoder = renderContextData.encoder;
 
 		if ( this._isRenderCameraDepthArray( renderContext ) === true ) {
+
+			encoder = this.commandBatcher.acquireRenderEncoder( 'renderContext_' + renderContext.id, true );
+			renderContextData.encoder = encoder;
 
 			const bundles = this._finishArrayCameraBundleEncoders( renderContextData );
 			const renderStages = renderContextData.arrayCameraRenderStages;
@@ -1571,7 +1819,8 @@ class WebGPUBackend extends Backend {
 
 		} else if ( renderContextData.currentPass ) {
 
-		  renderContextData.currentPass.end();
+			renderContextData.currentPass.end();
+			this.commandBatcher.onRenderPassClosed( encoder );
 
 		}
 
@@ -1617,15 +1866,6 @@ class WebGPUBackend extends Backend {
 
 		}
 
-		submit( this.device, renderContextData.encoder.finish() );
-
-		// pass and encoder are only valid between beginRender() and finishRender()
-
-		renderContextData.currentPass = null;
-		renderContextData.encoder = null;
-
-		//
-
 		if ( renderContext.textures !== null ) {
 
 			const textures = renderContext.textures;
@@ -1636,13 +1876,26 @@ class WebGPUBackend extends Backend {
 
 				if ( texture.generateMipmaps === true && texture.mipmapsAutoUpdate === true ) {
 
-					this.textureUtils.generateMipmaps( texture );
+					this.textureUtils.generateMipmaps( texture, encoder );
 
 				}
 
 			}
 
 		}
+
+		const flushNow = renderContext.renderTarget === null ||
+			renderContext.renderTarget.isXRRenderTarget === true ||
+			occlusionQueryCount > 0 ||
+			this.parameters.device !== undefined;
+
+		// pass and encoder are only valid between beginRender() and finishRender()
+
+		renderContextData.currentPass = null;
+		renderContextData.encoder = null;
+		renderContextData.passPending = false;
+
+		this.commandBatcher.finishRenderEncoder( encoder, flushNow );
 
 	}
 
@@ -1718,6 +1971,8 @@ class WebGPUBackend extends Backend {
 	updateViewport( renderContext ) {
 
 		const { currentPass } = this.get( renderContext );
+		if ( currentPass === null ) return;
+
 		const { x, y, width, height, minDepth, maxDepth } = renderContext.viewportValue;
 
 		currentPass.setViewport( x, y, width, height, minDepth, maxDepth );
@@ -1732,6 +1987,8 @@ class WebGPUBackend extends Backend {
 	updateScissor( renderContext ) {
 
 		const { currentPass } = this.get( renderContext );
+		if ( currentPass === null ) return;
+
 		const { x, y, width, height } = renderContext.scissorValue;
 
 		currentPass.setScissorRect( x, y, width, height );
@@ -1772,7 +2029,6 @@ class WebGPUBackend extends Backend {
 	 */
 	clear( color, depth, stencil, renderTargetContext = null ) {
 
-		const device = this.device;
 		const renderer = this.renderer;
 
 		let colorAttachments = [];
@@ -1888,9 +2144,7 @@ class WebGPUBackend extends Backend {
 
 		//
 
-		_commandEncoderDescriptor.label = 'clear';
-		const encoder = device.createCommandEncoder( _commandEncoderDescriptor );
-		_commandEncoderDescriptor.reset();
+		const encoder = this.commandBatcher.acquireClearEncoder( 'clear' );
 
 		const currentPass = encoder.beginRenderPass( {
 			colorAttachments,
@@ -1899,7 +2153,11 @@ class WebGPUBackend extends Backend {
 
 		currentPass.end();
 
-		submit( device, encoder.finish() );
+		const flushNow = renderTargetContext === null ||
+			( renderTargetContext.renderTarget !== null && renderTargetContext.renderTarget.isXRRenderTarget === true ) ||
+			this.parameters.device !== undefined;
+
+		this.commandBatcher.finishRenderEncoder( encoder, flushNow, false );
 
 	}
 
@@ -1912,6 +2170,8 @@ class WebGPUBackend extends Backend {
 	 * @param {Node|Array<Node>} computeGroup - The compute node(s).
 	 */
 	beginCompute( computeGroup ) {
+
+		this.commandBatcher.flush();
 
 		const groupGPU = this.get( computeGroup );
 
@@ -2066,7 +2326,7 @@ class WebGPUBackend extends Backend {
 
 		groupData.passEncoderGPU.end();
 
-		submit( this.device, groupData.cmdEncoderGPU.finish() );
+		this.commandBatcher.submitStandalone( groupData.cmdEncoderGPU.finish() );
 
 	}
 
@@ -2345,9 +2605,10 @@ class WebGPUBackend extends Backend {
 
 					const vp = subCamera.viewport;
 
+					const isBundleEncoder = renderContextData.bundleEncoders !== undefined;
+					if ( isBundleEncoder === false ) this._ensureRenderPassOpen( context, renderContextData );
 					let pass = renderContextData.currentPass;
 					let sets = renderContextData.currentSets;
-					const isBundleEncoder = renderContextData.bundleEncoders !== undefined;
 
 					if ( isBundleEncoder ) {
 
@@ -2395,6 +2656,8 @@ class WebGPUBackend extends Backend {
 		} else {
 
 			// Regular single camera rendering
+			this._ensureRenderPassOpen( context, renderContextData );
+
 			if ( renderContextData.currentPass ) {
 
 				// Handle occlusion queries
@@ -2611,6 +2874,7 @@ class WebGPUBackend extends Backend {
 	 */
 	updateTexture( texture, options ) {
 
+		this.commandBatcher.flush();
 		this.textureUtils.updateTexture( texture, options );
 
 	}
@@ -2622,6 +2886,7 @@ class WebGPUBackend extends Backend {
 	 */
 	generateMipmaps( texture ) {
 
+		this.commandBatcher.flush();
 		this.textureUtils.generateMipmaps( texture );
 
 	}
@@ -2634,6 +2899,7 @@ class WebGPUBackend extends Backend {
 	 */
 	destroyTexture( texture, isDefaultTexture = false ) {
 
+		this.commandBatcher.flush();
 		this.textureUtils.destroyTexture( texture, isDefaultTexture );
 
 	}
@@ -2652,6 +2918,7 @@ class WebGPUBackend extends Backend {
 	 */
 	async copyTextureToBuffer( texture, x, y, width, height, faceIndex ) {
 
+		this.commandBatcher.flush();
 		return this.textureUtils.copyTextureToBuffer( texture, x, y, width, height, faceIndex );
 
 	}
@@ -2717,6 +2984,13 @@ class WebGPUBackend extends Backend {
 	createTimestampQueryPool() {
 
 		return new WebGPUTimestampQueryPool( this.device );
+
+	}
+
+	resolveTimestamps() {
+
+		this.commandBatcher.flush();
+		super.resolveTimestamps();
 
 	}
 
@@ -2808,6 +3082,8 @@ class WebGPUBackend extends Backend {
 
 		renderContextData._currentPass = renderContextData.currentPass;
 		renderContextData._currentSets = renderContextData.currentSets;
+		renderContextData._passPending = renderContextData.passPending;
+		renderContextData.passPending = false;
 
 		renderContextData.currentSets = { attributes: {}, bindingGroups: [], pipeline: null, index: null };
 		renderContextData.currentPass = this.pipelineUtils.createBundleEncoder( renderContext );
@@ -2833,8 +3109,10 @@ class WebGPUBackend extends Backend {
 
 		renderContextData.currentSets = renderContextData._currentSets;
 		renderContextData.currentPass = renderContextData._currentPass;
+		renderContextData.passPending = renderContextData._passPending;
 		renderContextData._currentPass = null;
 		renderContextData._currentSets = null;
+		renderContextData._passPending = false;
 
 	}
 
@@ -2911,6 +3189,8 @@ class WebGPUBackend extends Backend {
 	 * @param {Buffer} uniformBuffer - The uniform buffer.
 	 */
 	destroyUniformBuffer( uniformBuffer ) {
+
+		this.commandBatcher.flush();
 
 		const uniformBufferData = this.get( uniformBuffer );
 
@@ -3042,6 +3322,7 @@ class WebGPUBackend extends Backend {
 	 */
 	destroyAttribute( attribute ) {
 
+		this.commandBatcher.flush();
 		this.attributeUtils.destroyAttribute( attribute );
 
 	}
@@ -3053,6 +3334,8 @@ class WebGPUBackend extends Backend {
 	 */
 	updateSize() {
 
+		this.commandBatcher.flush();
+
 		// the context configuration does not depend on the canvas size, so only the descriptor is reset
 
 		const canvasData = this.get( this.renderer.getCanvasTarget() );
@@ -3063,12 +3346,23 @@ class WebGPUBackend extends Backend {
 	}
 
 	/**
+	 * Flushes any batched commands so external WebGPU code sharing the device
+	 * observes all prior Three.js work in order.
+	 */
+	resetState() {
+
+		this.commandBatcher.flush();
+
+	}
+
+	/**
 	 * Frees the GPU resources of the given canvas target.
 	 *
 	 * @param {CanvasTarget} canvasTarget - The canvas target.
 	 */
 	destroyCanvasTarget( canvasTarget ) {
 
+		this.commandBatcher.flush();
 		this.destroyTexture( canvasTarget.colorTexture );
 		this.destroyTexture( canvasTarget.depthTexture );
 
@@ -3103,6 +3397,8 @@ class WebGPUBackend extends Backend {
 	 * @param {number} [dstLevel=0] - The destination mip level to copy to.
 	 */
 	copyTextureToTexture( srcTexture, dstTexture, srcRegion = null, dstPosition = null, srcLevel = 0, dstLevel = 0 ) {
+
+		this.commandBatcher.flush();
 
 		let dstX = 0;
 		let dstY = 0;
@@ -3246,7 +3542,7 @@ class WebGPUBackend extends Backend {
 
 		const generateMipmaps = texture.generateMipmaps === true && texture.mipmapsAutoUpdate === true && destinationGPU.mipLevelCount > 1;
 
-		if ( renderContextData.encoder && this._isRenderCameraDepthArray( renderContext ) === true ) {
+		if ( renderContextData.bundleEncoders && this._isRenderCameraDepthArray( renderContext ) === true ) {
 
 			// Layered draws are only executed in finishRender(), so preserve this copy as a render-stage boundary.
 			const bundles = this._finishArrayCameraBundleEncoders( renderContextData );
@@ -3271,13 +3567,22 @@ class WebGPUBackend extends Backend {
 
 		let encoder;
 
+		if ( renderContextData.passPending === true ) {
+
+			this._ensureRenderPassOpen( renderContext, renderContextData );
+
+		}
+
 		if ( renderContextData.currentPass ) {
 
 			renderContextData.currentPass.end();
+			this.commandBatcher.onRenderPassClosed( renderContextData.encoder );
 
 			encoder = renderContextData.encoder;
 
 		} else {
+
+			this.commandBatcher.flush();
 
 			_commandEncoderDescriptor.label = 'copyFramebufferToTexture_' + texture.id;
 			encoder = this.device.createCommandEncoder( _commandEncoderDescriptor );
@@ -3306,6 +3611,7 @@ class WebGPUBackend extends Backend {
 			this._continueTimestampQuery( descriptor );
 
 			renderContextData.currentPass = encoder.beginRenderPass( descriptor );
+			this.commandBatcher.onRenderPassOpened( renderContext, encoder );
 
 			this._resetRenderContextData( renderContextData );
 
@@ -3393,6 +3699,7 @@ class WebGPUBackend extends Backend {
 
 		await super.dispose();
 
+		this.commandBatcher.dispose();
 		this.bindingUtils.dispose();
 		this.textureUtils.dispose();
 
