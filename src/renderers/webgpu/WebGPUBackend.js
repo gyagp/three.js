@@ -1112,10 +1112,11 @@ class WebGPUBackend extends Backend {
 		const isLayered = this._isRenderCameraDepthArray( renderContext ) === true;
 
 		// Passes with discard storeOps, occlusion queries, layered camera bundles,
-		// or previously observed mid-pass splits cannot/should not split mid-pass
-		// (avoiding extra LoadOp.Load tile traffic on TBDR GPUs), so give them a
-		// clean encoder within the same batch.
-		let isolateEncoder = isLayered || occlusionQueryCount > 0 || renderContextData.preferIsolatedEncoder === true;
+		// or previously observed mid-pass splits on this renderTarget cannot/should not
+		// split mid-pass (avoiding extra LoadOp.Load tile traffic on TBDR GPUs), so
+		// give them a clean encoder within the same batch.
+		const targetKey = renderTarget !== null ? this.get( renderTarget ) : null;
+		let isolateEncoder = isLayered || occlusionQueryCount > 0 || ( targetKey !== null && targetKey.preferIsolatedEncoder === true );
 
 		if ( isolateEncoder === false && descriptor.depthStencilAttachment ) {
 
@@ -1202,11 +1203,111 @@ class WebGPUBackend extends Backend {
 		//
 
 		renderContextData.descriptor = descriptor;
-		this.commandBatcher.onBeginRender();
-		renderContextData.encoder = isLayered === true ? this.commandBatcher.acquireRenderEncoder( 'renderContext_' + renderContext.id, true ) : null;
+		this.commandBatcher.onBeginRender( renderContext );
+		renderContextData.encoder = null;
 		renderContextData.renderBundles = [];
 
+		if ( isLayered === false ) {
+
+			// Snapshot attachment load/store/clear state so a nested clear()
+			// (e.g. clearDepth() in onBeforeRender) cannot mutate the cached
+			// descriptor attachments before lazy beginRenderPass() runs.
+			this._snapshotPendingPassDescriptor( renderContext, renderContextData, descriptor );
+
+		}
+
 		this._resetRenderContextData( renderContextData );
+
+	}
+
+	/**
+	 * Snapshots mutable attachment load/store/clear properties for a pending
+	 * lazy render pass so nested clear() calls cannot overwrite them.
+	 *
+	 * @private
+	 * @param {RenderContext} renderContext - The render context.
+	 * @param {Object} renderContextData - The render context data.
+	 * @param {GPURenderPassDescriptor} descriptor - The render pass descriptor.
+	 */
+	_snapshotPendingPassDescriptor( renderContext, renderContextData, descriptor ) {
+
+		const colorAttachments = descriptor.colorAttachments;
+		const colorStates = [];
+
+		for ( let i = 0, l = colorAttachments.length; i < l; i ++ ) {
+
+			const att = colorAttachments[ i ];
+			const cv = att.clearValue;
+
+			colorStates.push( {
+				loadOp: att.loadOp,
+				storeOp: att.storeOp,
+				clearValue: cv !== undefined ? { r: cv.r, g: cv.g, b: cv.b, a: cv.a } : undefined
+			} );
+
+		}
+
+		let depthState = null;
+
+		if ( descriptor.depthStencilAttachment ) {
+
+			const dsa = descriptor.depthStencilAttachment;
+			depthState = {
+				depthLoadOp: dsa.depthLoadOp,
+				depthStoreOp: dsa.depthStoreOp,
+				depthClearValue: dsa.depthClearValue,
+				stencilLoadOp: dsa.stencilLoadOp,
+				stencilStoreOp: dsa.stencilStoreOp,
+				stencilClearValue: dsa.stencilClearValue
+			};
+
+		}
+
+		renderContextData.pendingPassState = { colorStates, depthState };
+
+	}
+
+	/**
+	 * Restores the snapshotted attachment state onto descriptor right before
+	 * lazily opening the render pass.
+	 *
+	 * @private
+	 * @param {Object} renderContextData - The render context data.
+	 */
+	_restorePendingPassDescriptor( renderContextData ) {
+
+		const state = renderContextData.pendingPassState;
+		if ( ! state ) return;
+
+		const { descriptor } = renderContextData;
+		const colorAttachments = descriptor.colorAttachments;
+
+		for ( let i = 0, l = state.colorStates.length; i < l; i ++ ) {
+
+			const att = colorAttachments[ i ];
+			const saved = state.colorStates[ i ];
+
+			att.loadOp = saved.loadOp;
+			att.storeOp = saved.storeOp;
+			att.clearValue = saved.clearValue;
+
+		}
+
+		if ( state.depthState && descriptor.depthStencilAttachment ) {
+
+			const dsa = descriptor.depthStencilAttachment;
+			const saved = state.depthState;
+
+			dsa.depthLoadOp = saved.depthLoadOp;
+			dsa.depthStoreOp = saved.depthStoreOp;
+			dsa.depthClearValue = saved.depthClearValue;
+			dsa.stencilLoadOp = saved.stencilLoadOp;
+			dsa.stencilStoreOp = saved.stencilStoreOp;
+			dsa.stencilClearValue = saved.stencilClearValue;
+
+		}
+
+		renderContextData.pendingPassState = null;
 
 	}
 
@@ -1244,6 +1345,8 @@ class WebGPUBackend extends Backend {
 
 			renderContextData.passPending = false;
 
+			this._restorePendingPassDescriptor( renderContextData );
+
 			const encoder = this.commandBatcher.acquireRenderEncoder( 'renderContext_' + renderContext.id, renderContextData.isolateEncoder );
 			renderContextData.encoder = encoder;
 			const currentPass = encoder.beginRenderPass( renderContextData.descriptor );
@@ -1280,9 +1383,14 @@ class WebGPUBackend extends Backend {
 		const renderContextData = this.get( renderContext );
 		const { descriptor } = renderContextData;
 
-		// Remember that this render context updates buffers mid-pass so future frames
-		// isolate its encoder up front with zero LoadOp.Load splits (important on TBDR GPUs).
-		renderContextData.preferIsolatedEncoder = true;
+		// Remember per RenderTarget (not per shared RenderContext) that this target
+		// updates buffers mid-pass so future frames isolate only its encoder without
+		// forcing unrelated single-draw targets sharing the RenderContext into separate encoders.
+		if ( renderContext.renderTarget !== null ) {
+
+			this.get( renderContext.renderTarget ).preferIsolatedEncoder = true;
+
+		}
 
 		renderContextData.currentPass.end();
 		this.commandBatcher.onRenderPassClosed( renderContextData.encoder );
@@ -1600,11 +1708,16 @@ class WebGPUBackend extends Backend {
 
 		}
 
-		// Layered render targets: execute the bundle for each layer.
+		// Layered render targets: acquire the isolated encoder only now (after all
+		// bundle recording and any mid-render texture uploads have completed) and
+		// execute the bundle for each layer.
 
-		const encoder = renderContextData.encoder;
+		let encoder = renderContextData.encoder;
 
 		if ( this._isRenderCameraDepthArray( renderContext ) === true ) {
+
+			encoder = this.commandBatcher.acquireRenderEncoder( 'renderContext_' + renderContext.id, true );
+			renderContextData.encoder = encoder;
 
 			const bundles = this._finishArrayCameraBundleEncoders( renderContextData );
 			const renderStages = renderContextData.arrayCameraRenderStages;
@@ -1773,7 +1886,8 @@ class WebGPUBackend extends Backend {
 
 		const flushNow = renderContext.renderTarget === null ||
 			renderContext.renderTarget.isXRRenderTarget === true ||
-			occlusionQueryCount > 0;
+			occlusionQueryCount > 0 ||
+			this.parameters.device !== undefined;
 
 		// pass and encoder are only valid between beginRender() and finishRender()
 
@@ -2040,7 +2154,8 @@ class WebGPUBackend extends Backend {
 		currentPass.end();
 
 		const flushNow = renderTargetContext === null ||
-			( renderTargetContext.renderTarget !== null && renderTargetContext.renderTarget.isXRRenderTarget === true );
+			( renderTargetContext.renderTarget !== null && renderTargetContext.renderTarget.isXRRenderTarget === true ) ||
+			this.parameters.device !== undefined;
 
 		this.commandBatcher.finishRenderEncoder( encoder, flushNow, false );
 
@@ -2211,7 +2326,7 @@ class WebGPUBackend extends Backend {
 
 		groupData.passEncoderGPU.end();
 
-		submit( this.device, groupData.cmdEncoderGPU.finish() );
+		this.commandBatcher.submitStandalone( groupData.cmdEncoderGPU.finish() );
 
 	}
 
@@ -3427,7 +3542,7 @@ class WebGPUBackend extends Backend {
 
 		const generateMipmaps = texture.generateMipmaps === true && texture.mipmapsAutoUpdate === true && destinationGPU.mipLevelCount > 1;
 
-		if ( renderContextData.encoder && this._isRenderCameraDepthArray( renderContext ) === true ) {
+		if ( renderContextData.bundleEncoders && this._isRenderCameraDepthArray( renderContext ) === true ) {
 
 			// Layered draws are only executed in finishRender(), so preserve this copy as a render-stage boundary.
 			const bundles = this._finishArrayCameraBundleEncoders( renderContextData );

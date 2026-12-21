@@ -2732,8 +2732,10 @@ class Renderer {
 	}
 
 	/**
-	 * Resets the backend's internal state cache. Useful when the rendering context is shared with
-	 * other libraries that change the state. A no-op for the WebGPU backend.
+	 * Resets the backend's internal state cache. Useful when the rendering context or GPU device
+	 * is shared with other libraries that issue GPU commands outside Three.js. On the WebGPU
+	 * backend, this flushes any batched offscreen commands so subsequent external queue operations
+	 * execute in order.
 	 */
 	resetState() {
 

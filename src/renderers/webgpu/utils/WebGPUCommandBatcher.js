@@ -33,14 +33,14 @@ class WebGPUCommandBatcher {
 		this._pendingCommands = [];
 		this._sharedEncoder = null;
 		this._preCopyEncoder = null;
-		this._nestedPreCopyEncoders = [];
-		this._renderDepth = 0;
 		this._sharedPassCount = 0;
 		this._passCount = 0;
 		this._activeRenderContext = null;
+		this._activeSharedOwner = null;
+		this._renderStack = [];
 		this._flushScheduled = false;
 
-		// Pool of reusable staging chunks: { gpu, size, u8, f32, u32, i32, offset, uploaded }
+		// Pool of reusable staging chunks: { gpu, size, u8, f32, u32, i32, offset, uploaded, touched }
 		this._chunks = [];
 		this._chunkIndex = 0;
 		this._overflowBuffers = [];
@@ -53,7 +53,33 @@ class WebGPUCommandBatcher {
 
 	get hasPendingCommands() {
 
-		return this._passCount > 0 || this._pendingCommands.length > 0 || this._sharedEncoder !== null || this._preCopyEncoder !== null || this._nestedPreCopyEncoders.length > 0;
+		if ( this._passCount > 0 || this._pendingCommands.length > 0 || this._sharedEncoder !== null || this._preCopyEncoder !== null ) {
+
+			return true;
+
+		}
+
+		for ( let i = 0; i < this._renderStack.length; i ++ ) {
+
+			if ( this._renderStack[ i ].preCopyEncoder !== null ) return true;
+
+		}
+
+		return false;
+
+	}
+
+	_hasPendingCopies() {
+
+		if ( this._preCopyEncoder !== null ) return true;
+
+		for ( let i = 0; i < this._renderStack.length; i ++ ) {
+
+			if ( this._renderStack[ i ].preCopyEncoder !== null ) return true;
+
+		}
+
+		return false;
 
 	}
 
@@ -188,10 +214,6 @@ class WebGPUCommandBatcher {
 
 	}
 
-	/**
-	 * Flushes any already-recorded commands when a nested pass is about to run
-	 * while an outer pass is open, or flushes normally outside a pass.
-	 */
 	_destroyOverflowBuffers() {
 
 		if ( this._overflowBuffers.length > 0 ) {
@@ -289,7 +311,7 @@ class WebGPUCommandBatcher {
 			queueMicrotask( () => {
 
 				this._flushScheduled = false;
-				if ( this.backend.device !== null && this._activeRenderContext === null ) this.flush();
+				if ( this.backend.device !== null && this._activeRenderContext === null && this._renderStack.length === 0 ) this.flush();
 
 			} );
 
@@ -299,17 +321,13 @@ class WebGPUCommandBatcher {
 
 	/**
 	 * Marks the start of a render call (before any pre-draw updates run) so the
-	 * batcher knows when a nested render is active while an outer pass is open.
+	 * batcher tracks the exact owner of the shared encoder vs. nested renders.
+	 *
+	 * @param {RenderContext} renderContext - The render context starting.
 	 */
-	onBeginRender() {
+	onBeginRender( renderContext ) {
 
-		this._renderDepth ++;
-
-		if ( this._renderDepth > 1 ) {
-
-			this._nestedPreCopyEncoders.push( null );
-
-		}
+		this._renderStack.push( { renderContext, preCopyEncoder: null } );
 
 	}
 
@@ -327,6 +345,16 @@ class WebGPUCommandBatcher {
 	acquireRenderEncoder( label, isolateEncoder = false ) {
 
 		if ( this._activeRenderContext !== null ) {
+
+			// An outer pass is already open on _sharedEncoder. If earlier completed
+			// passes are still sitting on _sharedEncoder ahead of the outer pass,
+			// split the outer pass first so those earlier passes enter _pendingCommands
+			// strictly ahead of this nested pass!
+			if ( this._sharedPassCount > 0 ) {
+
+				this.backend._splitSharedRenderPass( this._activeRenderContext );
+
+			}
 
 			return this._createEncoder( label );
 
@@ -358,6 +386,12 @@ class WebGPUCommandBatcher {
 
 		if ( this._activeRenderContext !== null ) {
 
+			if ( this._sharedPassCount > 0 ) {
+
+				this.backend._splitSharedRenderPass( this._activeRenderContext );
+
+			}
+
 			return this._createEncoder( label );
 
 		}
@@ -377,6 +411,7 @@ class WebGPUCommandBatcher {
 		if ( encoder === this._sharedEncoder ) {
 
 			this._activeRenderContext = renderContext;
+			this._activeSharedOwner = this._renderStack.length > 0 ? this._renderStack[ this._renderStack.length - 1 ] : null;
 
 		}
 
@@ -387,6 +422,7 @@ class WebGPUCommandBatcher {
 		if ( encoder === this._sharedEncoder ) {
 
 			this._activeRenderContext = null;
+			this._activeSharedOwner = null;
 
 		}
 
@@ -394,17 +430,20 @@ class WebGPUCommandBatcher {
 
 	_getCopyEncoder( passOpen ) {
 
-		if ( passOpen === true && this._nestedPreCopyEncoders.length > 0 ) {
+		const topFrame = this._renderStack.length > 0 ? this._renderStack[ this._renderStack.length - 1 ] : null;
 
-			const top = this._nestedPreCopyEncoders.length - 1;
+		// Only treat this write as belonging to a nested pass when an outer frame
+		// actually owns the open shared render pass (not when an outer pass is
+		// still lazily pending and the inner scene opened _sharedEncoder itself).
+		if ( passOpen === true && topFrame !== null && topFrame !== this._activeSharedOwner ) {
 
-			if ( this._nestedPreCopyEncoders[ top ] === null ) {
+			if ( topFrame.preCopyEncoder === null ) {
 
-				this._nestedPreCopyEncoders[ top ] = this._createEncoder( 'commandBatchNestedCopies' );
+				topFrame.preCopyEncoder = this._createEncoder( 'commandBatchNestedCopies' );
 
 			}
 
-			return this._nestedPreCopyEncoders[ top ];
+			return topFrame.preCopyEncoder;
 
 		}
 
@@ -452,9 +491,10 @@ class WebGPUCommandBatcher {
 	}
 
 	/**
-	 * Stages a buffer write when earlier passes are queued in the active batch.
-	 * Encodes copyBufferToBuffer() directly onto _sharedEncoder when no pass is
-	 * currently open, or onto _preCopyEncoder when a pass is already open.
+	 * Stages a buffer write when earlier passes or pending copy encoders are queued
+	 * in the active batch. Encodes copyBufferToBuffer() directly onto _sharedEncoder
+	 * when no pass is currently open, or onto _preCopyEncoder / the active nested
+	 * frame's preCopyEncoder when a pass is already open.
 	 *
 	 * Returns true if staged, or false if the caller should execute
 	 * device.queue.writeBuffer() directly.
@@ -468,11 +508,19 @@ class WebGPUCommandBatcher {
 	 */
 	stageBufferWrite( dstBuffer, dstOffset, source, srcByteOffset, byteSize ) {
 
-		if ( this._passCount === 0 && ( this._activeRenderContext === null || this._renderDepth <= 1 ) ) return false;
+		const passOpen = this._activeRenderContext !== null;
+		const topFrame = this._renderStack.length > 0 ? this._renderStack[ this._renderStack.length - 1 ] : null;
+		const isNestedUnderOpenPass = passOpen === true && topFrame !== null && topFrame !== this._activeSharedOwner;
+
+		// Must stage whenever:
+		// 1. Earlier completed passes are queued (_passCount > 0), OR
+		// 2. A pending copy encoder already exists (e.g., after a mid-pass flush()
+		//    drained _pendingCommands while _preCopyEncoder still holds older copies
+		//    that will execute after a direct queue.writeBuffer()!), OR
+		// 3. We are inside a nested render under an open outer pass.
+		if ( this._passCount === 0 && this._hasPendingCopies() === false && isNestedUnderOpenPass === false ) return false;
 
 		if ( byteSize === 0 ) return true;
-
-		const passOpen = this._activeRenderContext !== null;
 
 		// WebGPU copyBufferToBuffer requires 4-byte aligned offset and size.
 		if ( ( dstOffset & 3 ) !== 0 || ( byteSize & 3 ) !== 0 ) {
@@ -534,27 +582,30 @@ class WebGPUCommandBatcher {
 	 */
 	finishRenderEncoder( encoder, flushNow, isRender = true ) {
 
-		let nestedPreCopyEncoder = null;
+		let frame = null;
 
-		if ( isRender === true && this._renderDepth > 0 ) {
+		if ( isRender === true && this._renderStack.length > 0 ) {
 
-			if ( this._renderDepth > 1 && this._nestedPreCopyEncoders.length > 0 ) {
-
-				nestedPreCopyEncoder = this._nestedPreCopyEncoders.pop();
-
-			}
-
-			this._renderDepth --;
+			frame = this._renderStack.pop();
 
 		}
+
+		const framePreCopy = frame !== null ? frame.preCopyEncoder : null;
 
 		if ( encoder === this._sharedEncoder ) {
 
 			this._activeRenderContext = null;
+			this._activeSharedOwner = null;
 			this._sharedPassCount ++;
 			this._passCount ++;
 
-			if ( this._preCopyEncoder !== null ) {
+			if ( framePreCopy !== null ) {
+
+				this._pendingCommands.push( framePreCopy.finish() );
+
+			}
+
+			if ( this._preCopyEncoder !== null || framePreCopy !== null ) {
 
 				this._sealSharedEncoder();
 
@@ -565,9 +616,9 @@ class WebGPUCommandBatcher {
 			// Nested standalone pass while an outer pass owns _sharedEncoder
 			// and _preCopyEncoder: flush this nested pass's own pre-copies right
 			// ahead of its command buffer without touching the outer pass.
-			if ( nestedPreCopyEncoder !== null ) {
+			if ( framePreCopy !== null ) {
 
-				this._pendingCommands.push( nestedPreCopyEncoder.finish() );
+				this._pendingCommands.push( framePreCopy.finish() );
 
 			}
 
@@ -585,6 +636,55 @@ class WebGPUCommandBatcher {
 			this._scheduleFlush();
 
 		}
+
+	}
+
+	/**
+	 * Submits a standalone command buffer (e.g., from a compute pass) in strict
+	 * order after any completed passes and any staged copies belonging to the
+	 * active nested frame.
+	 *
+	 * @param {GPUCommandBuffer} commandBuffer - The finished command buffer to submit.
+	 */
+	submitStandalone( commandBuffer ) {
+
+		const device = this.backend.device;
+		if ( device === null ) return;
+
+		if ( this._activeRenderContext !== null ) {
+
+			if ( this._sharedPassCount > 0 ) {
+
+				this.backend._splitSharedRenderPass( this._activeRenderContext );
+
+			}
+
+			const topFrame = this._renderStack.length > 0 ? this._renderStack[ this._renderStack.length - 1 ] : null;
+
+			if ( topFrame !== null && topFrame !== this._activeSharedOwner && topFrame.preCopyEncoder !== null ) {
+
+				this._pendingCommands.push( topFrame.preCopyEncoder.finish() );
+				topFrame.preCopyEncoder = null;
+
+			} else if ( this._preCopyEncoder !== null && ( topFrame === null || topFrame === this._activeSharedOwner ) ) {
+
+				// Compute invoked directly from the active render pass (e.g. inside
+				// onBeforeRender / updateBefore after a mid-pass write): its staged
+				// uniform writes live on _preCopyEncoder, so submit them ahead of
+				// this compute pass!
+				this._pendingCommands.push( this._preCopyEncoder.finish() );
+				this._preCopyEncoder = null;
+
+			}
+
+			this._pendingCommands.push( commandBuffer );
+			this.flush();
+			return;
+
+		}
+
+		this.flush();
+		submit( device, commandBuffer );
 
 	}
 
@@ -613,22 +713,9 @@ class WebGPUCommandBatcher {
 			this._pendingCommands = [];
 			this._passCount = 0;
 
-			// Only reset staging chunks when the active pass has no pending pre-copy
+			// Only reset staging chunks when no open pass has pending pre-copy
 			// commands referencing them.
-			let hasNestedPreCopy = false;
-
-			for ( let i = 0; i < this._nestedPreCopyEncoders.length; i ++ ) {
-
-				if ( this._nestedPreCopyEncoders[ i ] !== null ) {
-
-					hasNestedPreCopy = true;
-					break;
-
-				}
-
-			}
-
-			const canResetStaging = this._preCopyEncoder === null && hasNestedPreCopy === false;
+			const canResetStaging = this._hasPendingCopies() === false;
 			this._uploadDirtyChunks( device, canResetStaging );
 
 			if ( commands.length === 1 ) {
@@ -647,7 +734,18 @@ class WebGPUCommandBatcher {
 
 		}
 
-		if ( this._pendingCommands.length === 0 && this._sharedEncoder === null && this._preCopyEncoder === null ) return;
+		if ( this._pendingCommands.length === 0 && this._sharedEncoder === null && this._hasPendingCopies() === false ) return;
+
+		for ( let i = 0; i < this._renderStack.length; i ++ ) {
+
+			if ( this._renderStack[ i ].preCopyEncoder !== null ) {
+
+				this._pendingCommands.push( this._renderStack[ i ].preCopyEncoder.finish() );
+				this._renderStack[ i ].preCopyEncoder = null;
+
+			}
+
+		}
 
 		if ( this._sharedEncoder !== null ) {
 
@@ -691,11 +789,11 @@ class WebGPUCommandBatcher {
 		this._pendingCommands.length = 0;
 		this._sharedEncoder = null;
 		this._preCopyEncoder = null;
-		this._nestedPreCopyEncoders.length = 0;
-		this._renderDepth = 0;
+		this._renderStack.length = 0;
 		this._sharedPassCount = 0;
 		this._passCount = 0;
 		this._activeRenderContext = null;
+		this._activeSharedOwner = null;
 
 		for ( let i = 0; i < this._chunks.length; i ++ ) {
 
@@ -713,6 +811,7 @@ class WebGPUCommandBatcher {
 	dispose() {
 
 		this._activeRenderContext = null;
+		this._activeSharedOwner = null;
 
 		if ( this.backend.device !== null ) {
 
