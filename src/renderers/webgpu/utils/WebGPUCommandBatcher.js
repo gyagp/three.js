@@ -1,0 +1,740 @@
+import { submit } from './WebGPUUtils.js';
+import GPUCommandEncoderDescriptor from '../descriptors/GPUCommandEncoderDescriptor.js';
+
+const _commandEncoderDescriptor = new GPUCommandEncoderDescriptor();
+
+const INITIAL_CHUNK_SIZE = 65536;
+const GROWTH_CHUNK_SIZE = 262144;
+const MAX_CHUNKS = 6; // 64 KiB + 5 * 256 KiB = 1,344 KiB peak cap
+const MAX_STAGED_WRITE_SIZE = GROWTH_CHUNK_SIZE;
+const MAX_BATCHED_PASSES = 64;
+const IDLE_RECLAIM_FLUSHES = 120;
+
+/**
+ * Coalesces consecutive offscreen render passes into a shared GPUCommandEncoder
+ * and a single queue.submit() without adding any public API.
+ *
+ * When a pass is lazily opened on first draw, all pre-draw buffer updates
+ * encode copyBufferToBuffer() directly onto the shared command encoder between
+ * passes. Multi-draw passes that update buffers after the pass has opened use
+ * a pre-pass copy encoder ordered cleanly ahead of the pass inside the same
+ * queue.submit(). Staged bytes live in a small pool of reusable staging chunks
+ * (reclaimed automatically when idle), uploaded in one queue.writeBuffer() per
+ * used chunk right before submit.
+ *
+ * @private
+ */
+class WebGPUCommandBatcher {
+
+	constructor( backend ) {
+
+		this.backend = backend;
+
+		this._pendingCommands = [];
+		this._sharedEncoder = null;
+		this._preCopyEncoder = null;
+		this._nestedPreCopyEncoders = [];
+		this._renderDepth = 0;
+		this._sharedPassCount = 0;
+		this._passCount = 0;
+		this._activeRenderContext = null;
+		this._flushScheduled = false;
+
+		// Pool of reusable staging chunks: { gpu, size, u8, f32, u32, i32, offset, uploaded }
+		this._chunks = [];
+		this._chunkIndex = 0;
+		this._overflowBuffers = [];
+
+		// Idle reclamation tracking for growth chunks beyond the initial 64 KiB chunk.
+		this._idleChunkFlushes = 0;
+		this._peakChunksInWindow = 1;
+
+	}
+
+	get hasPendingCommands() {
+
+		return this._passCount > 0 || this._pendingCommands.length > 0 || this._sharedEncoder !== null || this._preCopyEncoder !== null || this._nestedPreCopyEncoders.length > 0;
+
+	}
+
+	_createChunk( size ) {
+
+		const gpu = this.backend.device.createBuffer( {
+			label: 'commandBatchStaging',
+			size,
+			usage: GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST
+		} );
+		const buffer = new ArrayBuffer( size );
+
+		return {
+			gpu,
+			size,
+			u8: new Uint8Array( buffer ),
+			f32: new Float32Array( buffer ),
+			u32: new Uint32Array( buffer ),
+			i32: new Int32Array( buffer ),
+			offset: 0,
+			uploaded: 0,
+			touched: false
+		};
+
+	}
+
+	_acquireChunk( byteSize ) {
+
+		if ( this._chunks.length === 0 ) {
+
+			const initialSize = byteSize <= INITIAL_CHUNK_SIZE ? INITIAL_CHUNK_SIZE : GROWTH_CHUNK_SIZE;
+			this._chunks.push( this._createChunk( initialSize ) );
+
+		}
+
+		let chunk = this._chunks[ this._chunkIndex ];
+
+		if ( chunk.offset + byteSize <= chunk.size ) return chunk;
+
+		while ( this._chunkIndex + 1 < this._chunks.length ) {
+
+			this._chunkIndex ++;
+			chunk = this._chunks[ this._chunkIndex ];
+			if ( chunk.offset + byteSize <= chunk.size ) return chunk;
+
+		}
+
+		if ( this._chunks.length < MAX_CHUNKS ) {
+
+			chunk = this._createChunk( Math.max( GROWTH_CHUNK_SIZE, byteSize ) );
+			this._chunks.push( chunk );
+			this._chunkIndex = this._chunks.length - 1;
+			return chunk;
+
+		}
+
+		return null;
+
+	}
+
+	_createEncoder( label ) {
+
+		_commandEncoderDescriptor.label = label;
+		const encoder = this.backend.device.createCommandEncoder( _commandEncoderDescriptor );
+		_commandEncoderDescriptor.reset();
+		return encoder;
+
+	}
+
+	_copyToChunk( chunk, source, srcByteOffset, byteSize, stagingOffset ) {
+
+		// Zero-GC fast path for 4-byte-element TypedArrays (most uniform updates).
+		let dst = null;
+
+		if ( source instanceof Float32Array ) {
+
+			dst = chunk.f32;
+
+		} else if ( source instanceof Uint32Array ) {
+
+			dst = chunk.u32;
+
+		} else if ( source instanceof Int32Array ) {
+
+			dst = chunk.i32;
+
+		}
+
+		if ( dst !== null && ( srcByteOffset & 3 ) === 0 && ( byteSize & 3 ) === 0 ) {
+
+			const wordDst = stagingOffset >> 2;
+
+			if ( srcByteOffset === 0 && byteSize === source.byteLength ) {
+
+				dst.set( source, wordDst );
+				return;
+
+			}
+
+			const wordSrc = srcByteOffset >> 2;
+			const wordCount = byteSize >> 2;
+
+			for ( let i = 0; i < wordCount; i ++ ) dst[ wordDst + i ] = source[ wordSrc + i ];
+			return;
+
+		}
+
+		const srcBytes = ArrayBuffer.isView( source )
+			? new Uint8Array( source.buffer, source.byteOffset + srcByteOffset, byteSize )
+			: new Uint8Array( source, srcByteOffset, byteSize );
+
+		chunk.u8.set( srcBytes, stagingOffset );
+
+	}
+
+	_sealSharedEncoder() {
+
+		if ( this._sharedEncoder !== null ) {
+
+			if ( this._preCopyEncoder !== null ) {
+
+				this._pendingCommands.push( this._preCopyEncoder.finish() );
+				this._preCopyEncoder = null;
+
+			}
+
+			this._pendingCommands.push( this._sharedEncoder.finish() );
+			this._sharedEncoder = null;
+			this._sharedPassCount = 0;
+
+		}
+
+	}
+
+	/**
+	 * Flushes any already-recorded commands when a nested pass is about to run
+	 * while an outer pass is open, or flushes normally outside a pass.
+	 */
+	_destroyOverflowBuffers() {
+
+		if ( this._overflowBuffers.length > 0 ) {
+
+			for ( let i = 0; i < this._overflowBuffers.length; i ++ ) {
+
+				this._overflowBuffers[ i ].destroy();
+
+			}
+
+			this._overflowBuffers.length = 0;
+
+		}
+
+	}
+
+	_uploadDirtyChunks( device, resetChunks ) {
+
+		for ( let i = 0; i <= this._chunkIndex && i < this._chunks.length; i ++ ) {
+
+			const chunk = this._chunks[ i ];
+
+			if ( chunk.offset > chunk.uploaded ) {
+
+				device.queue.writeBuffer( chunk.gpu, chunk.uploaded, chunk.u8, chunk.uploaded, chunk.offset - chunk.uploaded );
+				chunk.uploaded = chunk.offset;
+
+			}
+
+			if ( resetChunks === true ) {
+
+				chunk.offset = 0;
+				chunk.uploaded = 0;
+				chunk.touched = false;
+
+			}
+
+		}
+
+		if ( resetChunks === true ) {
+
+			this._chunkIndex = 0;
+
+		}
+
+	}
+
+	_reclaimIdleChunks( usedChunks ) {
+
+		if ( this._chunks.length <= 1 ) {
+
+			this._idleChunkFlushes = 0;
+			this._peakChunksInWindow = 1;
+			return;
+
+		}
+
+		if ( usedChunks >= this._chunks.length ) {
+
+			this._idleChunkFlushes = 0;
+			this._peakChunksInWindow = 1;
+			return;
+
+		}
+
+		if ( usedChunks > this._peakChunksInWindow ) {
+
+			this._peakChunksInWindow = usedChunks;
+
+		}
+
+		if ( ++ this._idleChunkFlushes >= IDLE_RECLAIM_FLUSHES ) {
+
+			const keepCount = Math.max( 1, this._peakChunksInWindow );
+
+			for ( let i = keepCount; i < this._chunks.length; i ++ ) {
+
+				this._chunks[ i ].gpu.destroy();
+
+			}
+
+			this._chunks.length = keepCount;
+			this._idleChunkFlushes = 0;
+			this._peakChunksInWindow = 1;
+
+		}
+
+	}
+
+	_scheduleFlush() {
+
+		if ( this._flushScheduled === false ) {
+
+			this._flushScheduled = true;
+			queueMicrotask( () => {
+
+				this._flushScheduled = false;
+				if ( this.backend.device !== null && this._activeRenderContext === null ) this.flush();
+
+			} );
+
+		}
+
+	}
+
+	/**
+	 * Marks the start of a render call (before any pre-draw updates run) so the
+	 * batcher knows when a nested render is active while an outer pass is open.
+	 */
+	onBeginRender() {
+
+		this._renderDepth ++;
+
+		if ( this._renderDepth > 1 ) {
+
+			this._nestedPreCopyEncoders.push( null );
+
+		}
+
+	}
+
+	/**
+	 * Acquires an encoder for a render pass. Reuses _sharedEncoder for
+	 * sequential passes when isolateEncoder is false; seals _sharedEncoder
+	 * first if isolateEncoder is true (e.g., MSAA discard attachments or
+	 * occlusion queries) so the pass gets a clean encoder without mid-pass
+	 * splitting.
+	 *
+	 * @param {string} label - Label if a new encoder must be created.
+	 * @param {boolean} isolateEncoder - Whether this pass needs a fresh encoder.
+	 * @return {GPUCommandEncoder} Encoder for the pass.
+	 */
+	acquireRenderEncoder( label, isolateEncoder = false ) {
+
+		if ( this._activeRenderContext !== null ) {
+
+			return this._createEncoder( label );
+
+		}
+
+		if ( isolateEncoder === true && this._sharedPassCount > 0 ) {
+
+			this._sealSharedEncoder();
+
+		}
+
+		if ( this._sharedEncoder === null ) {
+
+			this._sharedEncoder = this._createEncoder( label );
+
+		}
+
+		return this._sharedEncoder;
+
+	}
+
+	/**
+	 * Acquires the shared encoder for an immediate non-drawing pass (e.g. clear).
+	 *
+	 * @param {string} label - Label if a new encoder must be created.
+	 * @return {GPUCommandEncoder} Encoder for the pass.
+	 */
+	acquireClearEncoder( label ) {
+
+		if ( this._activeRenderContext !== null ) {
+
+			return this._createEncoder( label );
+
+		}
+
+		if ( this._sharedEncoder === null ) {
+
+			this._sharedEncoder = this._createEncoder( label );
+
+		}
+
+		return this._sharedEncoder;
+
+	}
+
+	onRenderPassOpened( renderContext, encoder ) {
+
+		if ( encoder === this._sharedEncoder ) {
+
+			this._activeRenderContext = renderContext;
+
+		}
+
+	}
+
+	onRenderPassClosed( encoder ) {
+
+		if ( encoder === this._sharedEncoder ) {
+
+			this._activeRenderContext = null;
+
+		}
+
+	}
+
+	_getCopyEncoder( passOpen ) {
+
+		if ( passOpen === true && this._nestedPreCopyEncoders.length > 0 ) {
+
+			const top = this._nestedPreCopyEncoders.length - 1;
+
+			if ( this._nestedPreCopyEncoders[ top ] === null ) {
+
+				this._nestedPreCopyEncoders[ top ] = this._createEncoder( 'commandBatchNestedCopies' );
+
+			}
+
+			return this._nestedPreCopyEncoders[ top ];
+
+		}
+
+		if ( passOpen === false && this._sharedEncoder !== null ) {
+
+			return this._sharedEncoder;
+
+		}
+
+		if ( passOpen === true && this._sharedPassCount > 0 ) {
+
+			this.backend._splitSharedRenderPass( this._activeRenderContext );
+
+		}
+
+		if ( this._preCopyEncoder === null ) {
+
+			this._preCopyEncoder = this._createEncoder( 'commandBatchCopies' );
+
+		}
+
+		return this._preCopyEncoder;
+
+	}
+
+	_stageWithOverflowBuffer( dstBuffer, dstOffset, source, srcByteOffset, byteSize, copyEncoder ) {
+
+		const device = this.backend.device;
+		const temp = device.createBuffer( {
+			label: 'commandBatchOverflow',
+			size: byteSize,
+			usage: GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST
+		} );
+
+		const srcBytes = ArrayBuffer.isView( source )
+			? new Uint8Array( source.buffer, source.byteOffset + srcByteOffset, byteSize )
+			: new Uint8Array( source, srcByteOffset, byteSize );
+
+		device.queue.writeBuffer( temp, 0, srcBytes, 0, byteSize );
+		copyEncoder.copyBufferToBuffer( temp, 0, dstBuffer, dstOffset, byteSize );
+		this._overflowBuffers.push( temp );
+
+		return true;
+
+	}
+
+	/**
+	 * Stages a buffer write when earlier passes are queued in the active batch.
+	 * Encodes copyBufferToBuffer() directly onto _sharedEncoder when no pass is
+	 * currently open, or onto _preCopyEncoder when a pass is already open.
+	 *
+	 * Returns true if staged, or false if the caller should execute
+	 * device.queue.writeBuffer() directly.
+	 *
+	 * @param {GPUBuffer} dstBuffer - Destination GPU buffer.
+	 * @param {number} dstOffset - Byte offset in destination buffer.
+	 * @param {ArrayBufferView|ArrayBuffer} source - Source CPU data.
+	 * @param {number} srcByteOffset - Byte offset into source.
+	 * @param {number} byteSize - Byte length to copy.
+	 * @return {boolean} Whether the write was staged.
+	 */
+	stageBufferWrite( dstBuffer, dstOffset, source, srcByteOffset, byteSize ) {
+
+		if ( this._passCount === 0 && ( this._activeRenderContext === null || this._renderDepth <= 1 ) ) return false;
+
+		if ( byteSize === 0 ) return true;
+
+		const passOpen = this._activeRenderContext !== null;
+
+		// WebGPU copyBufferToBuffer requires 4-byte aligned offset and size.
+		if ( ( dstOffset & 3 ) !== 0 || ( byteSize & 3 ) !== 0 ) {
+
+			this.flush();
+			return false;
+
+		}
+
+		if ( byteSize > MAX_STAGED_WRITE_SIZE ) {
+
+			if ( passOpen === false ) {
+
+				this.flush();
+				return false;
+
+			}
+
+			const copyEncoder = this._getCopyEncoder( passOpen );
+			return this._stageWithOverflowBuffer( dstBuffer, dstOffset, source, srcByteOffset, byteSize, copyEncoder );
+
+		}
+
+		const chunk = this._acquireChunk( byteSize );
+
+		if ( chunk === null ) {
+
+			if ( passOpen === false ) {
+
+				this.flush();
+				return false;
+
+			}
+
+			const copyEncoder = this._getCopyEncoder( passOpen );
+			return this._stageWithOverflowBuffer( dstBuffer, dstOffset, source, srcByteOffset, byteSize, copyEncoder );
+
+		}
+
+		const copyEncoder = this._getCopyEncoder( passOpen );
+		const stagingOffset = chunk.offset;
+
+		this._copyToChunk( chunk, source, srcByteOffset, byteSize, stagingOffset );
+		chunk.offset += byteSize;
+		chunk.touched = true;
+
+		copyEncoder.copyBufferToBuffer( chunk.gpu, stagingOffset, dstBuffer, dstOffset, byteSize );
+
+		return true;
+
+	}
+
+	/**
+	 * Completes a render pass or clear pass on the given encoder.
+	 *
+	 * @param {GPUCommandEncoder} encoder - Encoder used for the pass.
+	 * @param {boolean} flushNow - Whether to submit the accumulated batch immediately.
+	 * @param {boolean} [isRender=true] - Whether this matches an onBeginRender() call.
+	 */
+	finishRenderEncoder( encoder, flushNow, isRender = true ) {
+
+		let nestedPreCopyEncoder = null;
+
+		if ( isRender === true && this._renderDepth > 0 ) {
+
+			if ( this._renderDepth > 1 && this._nestedPreCopyEncoders.length > 0 ) {
+
+				nestedPreCopyEncoder = this._nestedPreCopyEncoders.pop();
+
+			}
+
+			this._renderDepth --;
+
+		}
+
+		if ( encoder === this._sharedEncoder ) {
+
+			this._activeRenderContext = null;
+			this._sharedPassCount ++;
+			this._passCount ++;
+
+			if ( this._preCopyEncoder !== null ) {
+
+				this._sealSharedEncoder();
+
+			}
+
+		} else {
+
+			// Nested standalone pass while an outer pass owns _sharedEncoder
+			// and _preCopyEncoder: flush this nested pass's own pre-copies right
+			// ahead of its command buffer without touching the outer pass.
+			if ( nestedPreCopyEncoder !== null ) {
+
+				this._pendingCommands.push( nestedPreCopyEncoder.finish() );
+
+			}
+
+			this._pendingCommands.push( encoder.finish() );
+			this._passCount ++;
+
+		}
+
+		if ( flushNow === true || this._passCount >= MAX_BATCHED_PASSES ) {
+
+			this.flush();
+
+		} else {
+
+			this._scheduleFlush();
+
+		}
+
+	}
+
+	/**
+	 * Submits all queued command buffers and staged uploads in a single queue.submit().
+	 * If called mid-pass (e.g., destroyTexture/updateTexture from onBeforeRender),
+	 * flushes all completed earlier passes while keeping the active pass open and
+	 * preserving any staging bytes referenced by the active pass's pre-copy encoder.
+	 */
+	flush() {
+
+		const device = this.backend.device;
+		if ( device === null ) return;
+
+		if ( this._activeRenderContext !== null ) {
+
+			if ( this._sharedPassCount > 0 ) {
+
+				this.backend._splitSharedRenderPass( this._activeRenderContext );
+
+			}
+
+			if ( this._pendingCommands.length === 0 ) return;
+
+			const commands = this._pendingCommands;
+			this._pendingCommands = [];
+			this._passCount = 0;
+
+			// Only reset staging chunks when the active pass has no pending pre-copy
+			// commands referencing them.
+			let hasNestedPreCopy = false;
+
+			for ( let i = 0; i < this._nestedPreCopyEncoders.length; i ++ ) {
+
+				if ( this._nestedPreCopyEncoders[ i ] !== null ) {
+
+					hasNestedPreCopy = true;
+					break;
+
+				}
+
+			}
+
+			const canResetStaging = this._preCopyEncoder === null && hasNestedPreCopy === false;
+			this._uploadDirtyChunks( device, canResetStaging );
+
+			if ( commands.length === 1 ) {
+
+				submit( device, commands[ 0 ] );
+
+			} else {
+
+				device.queue.submit( commands );
+
+			}
+
+			if ( canResetStaging === true ) this._destroyOverflowBuffers();
+
+			return;
+
+		}
+
+		if ( this._pendingCommands.length === 0 && this._sharedEncoder === null && this._preCopyEncoder === null ) return;
+
+		if ( this._sharedEncoder !== null ) {
+
+			this._sealSharedEncoder();
+
+		} else if ( this._preCopyEncoder !== null ) {
+
+			this._pendingCommands.push( this._preCopyEncoder.finish() );
+			this._preCopyEncoder = null;
+
+		}
+
+		const commands = this._pendingCommands;
+		this._pendingCommands = [];
+		this._passCount = 0;
+
+		const usedChunks = ( this._chunks.length > 0 && this._chunks[ this._chunkIndex ].touched === true ) ? this._chunkIndex + 1 : 0;
+		this._uploadDirtyChunks( device, true );
+
+		if ( commands.length === 1 ) {
+
+			submit( device, commands[ 0 ] );
+
+		} else if ( commands.length > 1 ) {
+
+			device.queue.submit( commands );
+
+		}
+
+		this._destroyOverflowBuffers();
+
+		this._reclaimIdleChunks( usedChunks );
+
+	}
+
+	/**
+	 * Drops queued state cleanly when the GPUDevice is lost without issuing queue submits.
+	 */
+	onDeviceLost() {
+
+		this._pendingCommands.length = 0;
+		this._sharedEncoder = null;
+		this._preCopyEncoder = null;
+		this._nestedPreCopyEncoders.length = 0;
+		this._renderDepth = 0;
+		this._sharedPassCount = 0;
+		this._passCount = 0;
+		this._activeRenderContext = null;
+
+		for ( let i = 0; i < this._chunks.length; i ++ ) {
+
+			this._chunks[ i ].offset = 0;
+			this._chunks[ i ].uploaded = 0;
+			this._chunks[ i ].touched = false;
+
+		}
+
+		this._chunkIndex = 0;
+		this._destroyOverflowBuffers();
+
+	}
+
+	dispose() {
+
+		this._activeRenderContext = null;
+
+		if ( this.backend.device !== null ) {
+
+			this.flush();
+
+		} else {
+
+			this._destroyOverflowBuffers();
+
+		}
+
+		for ( let i = 0; i < this._chunks.length; i ++ ) {
+
+			this._chunks[ i ].gpu.destroy();
+
+		}
+
+		this._chunks.length = 0;
+		this._chunkIndex = 0;
+
+	}
+
+}
+
+export default WebGPUCommandBatcher;

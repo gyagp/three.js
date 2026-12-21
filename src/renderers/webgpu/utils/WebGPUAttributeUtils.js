@@ -73,12 +73,13 @@ function copyPaddedItems( array, paddedArray, count, itemSize, paddedItemSize ) 
  * @private
  * @function
  * @param {GPUDevice} device - The GPU device calling `writeBuffer()`.
+ * @param {?WebGPUCommandBatcher} batcher - The command batcher, or `null` to write directly.
  * @param {GPUBuffer} buffer - The GPU buffer, properly sized to a multiple of 4 bytes.
  * @param {TypedArray} array - The source array.
  * @param {number} start - The index of the first element to write.
  * @param {number} count - The number of elements to write.
  */
-function writeBufferAligned( device, buffer, array, start, count ) {
+function writeBufferAligned( device, batcher, buffer, array, start, count ) {
 
 	const bytes = new Uint8Array( array.buffer, array.byteOffset, array.byteLength );
 
@@ -86,14 +87,28 @@ function writeBufferAligned( device, buffer, array, start, count ) {
 	const byteEnd = ( start + count ) * array.BYTES_PER_ELEMENT;
 	const alignedEnd = Math.floor( byteEnd / 4 ) * 4;
 
-	if ( alignedEnd > byteStart ) device.queue.writeBuffer( buffer, byteStart, bytes, byteStart, alignedEnd - byteStart );
+	if ( alignedEnd > byteStart ) {
+
+		const len = alignedEnd - byteStart;
+
+		if ( batcher === null || batcher.stageBufferWrite( buffer, byteStart, bytes, byteStart, len ) === false ) {
+
+			device.queue.writeBuffer( buffer, byteStart, bytes, byteStart, len );
+
+		}
+
+	}
 
 	if ( byteEnd > alignedEnd ) {
 
 		_tail.fill( 0 );
 		_tail.set( bytes.subarray( alignedEnd, alignedEnd + 4 ) );
 
-		device.queue.writeBuffer( buffer, alignedEnd, _tail );
+		if ( batcher === null || batcher.stageBufferWrite( buffer, alignedEnd, _tail, 0, 4 ) === false ) {
+
+			device.queue.writeBuffer( buffer, alignedEnd, _tail );
+
+		}
 
 	}
 
@@ -245,7 +260,7 @@ class WebGPUAttributeUtils {
 
 			_bufferDescriptor.reset();
 
-			writeBufferAligned( device, buffer, array, 0, array.length );
+			writeBufferAligned( device, null, buffer, array, 0, array.length );
 
 			bufferData.buffer = buffer;
 
@@ -295,15 +310,17 @@ class WebGPUAttributeUtils {
 
 		const needsAlignment = isTypedArray( array ) && array.BYTES_PER_ELEMENT < 4;
 
+		const batcher = backend.commandBatcher;
+
 		if ( updateRanges.length === 0 ) {
 
 			// Not using update ranges
 
 			if ( needsAlignment ) {
 
-				writeBufferAligned( device, buffer, array, 0, array.length );
+				writeBufferAligned( device, batcher, buffer, array, 0, array.length );
 
-			} else {
+			} else if ( batcher.stageBufferWrite( buffer, 0, array, 0, array.byteLength ) === false ) {
 
 				device.queue.writeBuffer( buffer, 0, array, 0 );
 
@@ -348,13 +365,18 @@ class WebGPUAttributeUtils {
 
 				if ( needsAlignment ) {
 
-					writeBufferAligned( device, buffer, array, dataOffset, size );
+					writeBufferAligned( device, batcher, buffer, array, dataOffset, size );
 
 				} else {
 
 					const bufferOffset = dataOffset * ( isTyped ? array.BYTES_PER_ELEMENT : 1 ); // bufferOffset is always in bytes
+					const byteSize = size * ( isTyped ? array.BYTES_PER_ELEMENT : 1 );
 
-					device.queue.writeBuffer( buffer, bufferOffset, array, dataOffset, size );
+					if ( batcher.stageBufferWrite( buffer, bufferOffset, array, bufferOffset, byteSize ) === false ) {
+
+						device.queue.writeBuffer( buffer, bufferOffset, array, dataOffset, size );
+
+					}
 
 				}
 
